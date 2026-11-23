@@ -10,6 +10,7 @@
 // Options:
 //   --package N   which package (1–12). Default 1.
 //   --only        keep only members who have no package above N at the cutoff.
+//   --after "2026-11-22 00:58:14"  only purchases strictly after this IST time (e.g. the last row of an earlier export).
 //   --until "2026-11-22 23:00"   cutoff, read as IST. Default: today 11:00 PM IST.
 //   --out my-file.csv            file name.
 import { writeFileSync } from 'node:fs'
@@ -27,12 +28,12 @@ function todayIst() {
   return new Date(Date.now() + IST_OFFSET_MINUTES * 60_000).toISOString().slice(0, 10)
 }
 
-/** "YYYY-MM-DD HH:MM" read as IST → a Date. */
-function parseIst(text) {
-  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})$/.exec(text.trim())
-  if (!m) throw new Error(`--until must look like "2026-11-22 23:00" (IST), got "${text}"`)
-  const [, y, mo, d, h, mi] = m.map(Number)
-  return new Date(Date.UTC(y, mo - 1, d, h, mi) - IST_OFFSET_MINUTES * 60_000)
+/** "YYYY-MM-DD HH:MM" or "YYYY-MM-DD HH:MM:SS" read as IST → a Date. */
+function parseIst(text, option) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(text.trim())
+  if (!m) throw new Error(`${option} must look like "2026-11-22 23:00" or "2026-11-22 00:58:14" (IST), got "${text}"`)
+  const [y, mo, d, h, mi, sec = 0] = m.slice(1).map((v) => (v === undefined ? undefined : Number(v)))
+  return new Date(Date.UTC(y, mo - 1, d, h, mi, sec) - IST_OFFSET_MINUTES * 60_000)
 }
 
 /** A Date shown in IST as "YYYY-MM-DD HH:MM:SS". */
@@ -44,14 +45,16 @@ const pkg = Number(arg('--package') ?? 1)
 if (!Number.isInteger(pkg) || pkg < 1 || pkg > 12) throw new Error(`--package must be a number from 1 to 12, got "${arg('--package')}"`)
 const only = process.argv.includes('--only')
 const untilText = arg('--until') ?? `${todayIst()} 23:00`
-const until = parseIst(untilText)
-const out = arg('--out') ?? `package${pkg}_${only ? 'only' : 'buyers'}_${untilText.slice(0, 10)}.csv`
-const who = only ? `Members whose highest package is ${pkg}` : `Package ${pkg} buyers`
+const until = parseIst(untilText, '--until')
+const afterText = arg('--after')
+const after = afterText === undefined ? undefined : parseIst(afterText, '--after')
+const out = arg('--out') ?? `package${pkg}_${only ? 'only' : 'buyers'}${after ? `_after_${afterText.trim().replace(/[ :]/g, '-')}` : ''}_${untilText.slice(0, 10)}.csv`
+const who = `${only ? `Members whose highest package is ${pkg}` : `Package ${pkg} buyers`}${after ? `, bought after ${afterText} IST` : ''}`
 
 const prisma = new PrismaClient()
 try {
   let rows = await prisma.packagePurchase.findMany({
-    where: { package: pkg, purchasedAt: { lte: until } },
+    where: { package: pkg, purchasedAt: { lte: until, ...(after ? { gt: after } : {}) } },
     orderBy: [{ purchasedAt: 'asc' }, { blockNumber: 'asc' }, { logIndex: 'asc' }],
     select: { memberAddress: true, purchasedAt: true },
   })
@@ -74,6 +77,12 @@ try {
   console.log(`${who}, up to ${untilText} IST: ${rows.length}`)
   if (rows.length > 0) console.log(`First: ${formatIst(rows[0].purchasedAt)} IST   Last: ${formatIst(rows.at(-1).purchasedAt)} IST`)
   console.log(`Saved to ${out}`)
+
+  if (after) {
+    // Purchases in the same second as --after are left out; say so, so nobody is silently missed.
+    const sameSecond = await prisma.packagePurchase.count({ where: { package: pkg, purchasedAt: { gte: after, lt: new Date(after.getTime() + 1000) } } })
+    if (sameSecond > 1) console.log(`Note: ${sameSecond} package ${pkg} purchases happened at exactly ${afterText} IST. They are not in this file; check they were all in the earlier one.`)
+  }
 } catch (err) {
   // Prisma's own errors are very long; show just the reason.
   console.error(`Export failed: ${String(err?.message ?? err).trim().split('\n').filter(Boolean).at(-1)}`)
