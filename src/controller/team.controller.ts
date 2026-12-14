@@ -17,6 +17,25 @@ const downline = (address: string) => Prisma.sql`
     SELECT m.address, t.depth + 1 FROM "Member" m JOIN team t ON m.sponsor = t.address WHERE m.address <> m.sponsor
   )`
 
+/** How deep the Generation Team goes in the binary generation tree (the L12 tree). */
+const GENERATIONS = 12
+
+// Everyone below `address` in the binary generation tree, up to 12 generations; depth = generation.
+const generationTeam = (address: string) => Prisma.sql`
+  WITH RECURSIVE team AS (
+    SELECT address, 1 AS depth FROM "Member" WHERE "genParent" = ${address}
+    UNION ALL
+    SELECT m.address, t.depth + 1 FROM "Member" m JOIN team t ON m."genParent" = t.address WHERE t.depth < ${GENERATIONS}
+  )`
+
+// Every member ever seated in one of `address`'s S3 (x3) matrices, any package or cycle, listed once.
+const matrixTeam = (address: string) => Prisma.sql`
+  WITH team AS (
+    SELECT DISTINCT buyer AS address, 1 AS depth FROM "X3Payment" WHERE receiver = ${address} AND buyer <> ${address}
+  )`
+
+const TEAMS = { referral: downline, generation: generationTeam, matrix: matrixTeam } as const
+
 // ─── GET /api/members/:address/team-overview ──────────────
 // Team size and how many members sit at each package level (0 = registered, no package yet).
 export const getTeamOverview = async (req: Request, res: Response) => {
@@ -50,14 +69,17 @@ const teamQuery = z.object({
   /** 0 = whole team, 1 = directs only. */
   depth: z.coerce.number().int().min(0).default(0),
   sort: z.enum(['level', 'newest']).default('level'),
+  /** referral = sponsor chain (Total / Direct Team), generation = L12 tree, matrix = S3 matrix slots. */
+  tree: z.enum(['referral', 'generation', 'matrix']).default('referral'),
 })
 
-// ─── GET /api/members/:address/team?minLevel=&maxLevel=&search=&depth=&sort=&page=&pageSize= ─
+// ─── GET /api/members/:address/team?tree=&minLevel=&maxLevel=&search=&depth=&sort=&page=&pageSize= ─
 // The downline. sort=level: lowest package first (the members who most need support); sort=newest: latest joiners first.
 export const getTeam = async (req: Request, res: Response) => {
   const parsed = teamQuery.safeParse(req.query)
-  if (!parsed.success) throw new HttpError(400, `minLevel and maxLevel must be between 0 and ${PACKAGE_COUNT}`)
-  const { minLevel, maxLevel, search, depth, sort } = parsed.data
+  if (!parsed.success) throw new HttpError(400, `minLevel and maxLevel must be between 0 and ${PACKAGE_COUNT}, tree referral, generation or matrix`)
+  const { minLevel, maxLevel, search, depth, sort, tree } = parsed.data
+  const team = TEAMS[tree]
   const address = addressParam(req)
   await requireMember(address)
   const { page, pageSize, skip, take } = pagination(req)
@@ -71,7 +93,7 @@ export const getTeam = async (req: Request, res: Response) => {
     prisma.$queryRaw<
       { address: string; regId: number; sponsor: string; highestPackage: number; registeredAt: Date; depth: number; directs: bigint }[]
     >`
-      ${downline(address)}
+      ${team(address)}
       SELECT m.address, m."regId", m.sponsor, m."highestPackage", m."registeredAt", t.depth,
              (SELECT count(*) FROM "Member" d WHERE d.sponsor = m.address AND d.address <> d.sponsor)::bigint AS directs
       FROM team t JOIN "Member" m ON m.address = t.address
@@ -79,7 +101,7 @@ export const getTeam = async (req: Request, res: Response) => {
       ORDER BY ${order}
       LIMIT ${take} OFFSET ${skip}`,
     prisma.$queryRaw<{ count: bigint }[]>`
-      ${downline(address)}
+      ${team(address)}
       SELECT count(*)::bigint AS count
       FROM team t JOIN "Member" m ON m.address = t.address
       WHERE ${filters}`,
